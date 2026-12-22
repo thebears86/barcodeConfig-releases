@@ -1,0 +1,52 @@
+name: Publish signed Windows assets
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: public-windows-release
+jobs:
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify signed version and Windows executable
+        run: |
+          node <<'JS'
+          const fs = require('node:fs'), crypto = require('node:crypto');
+          const key = crypto.createPublicKey({format:'der',type:'spki',
+            key:Buffer.from('302a300506032b6570032100481fb3f7f6d2faa9c2aed7706807264d13734da7f0134ef7287766b639d7c3c6','hex')});
+          const msg = fs.readFileSync('release.txt');
+          const tag = process.env.GITHUB_REF_NAME;
+          const hash = crypto.createHash('sha256').update(fs.readFileSync('barcode-config.exe')).digest('hex');
+          if (!/^v\d+\.\d+\.\d+$/.test(tag) ||
+              !msg.equals(Buffer.from(tag.slice(1)+' '+hash)) ||
+              !crypto.verify(null,msg,key,fs.readFileSync('release.sig'))) {
+            throw new Error('Invalid signed release');
+          }
+          JS
+      - name: Publish all three files together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          test "$latest" != "$tag"
+          test "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)" = "$tag"
+          if gh release view "$tag" --json isDraft --jq .isDraft > "$RUNNER_TEMP/draft"; then
+            test "$(cat "$RUNNER_TEMP/draft")" = true
+          else
+            gh release create "$tag" --draft --verify-tag --title "Barcode Config $tag" \
+              --notes "Windows x64 · 처음 설치할 때는 barcode-config.exe만 받으세요. 기존 앱에서는 업데이트 확인을 누르세요."
+          fi
+          gh release upload "$tag" barcode-config.exe release.sig release.txt --clobber
+          gh release download "$tag" --dir "$RUNNER_TEMP/verify"
+          test "$(find "$RUNNER_TEMP/verify" -type f | wc -l)" -eq 3
+          for file in barcode-config.exe release.sig release.txt; do cmp "$file" "$RUNNER_TEMP/verify/$file"; done
+          gh release edit "$tag" --draft=false --latest
